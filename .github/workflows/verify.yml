@@ -1,0 +1,69 @@
+name: verify-bench
+on:
+  workflow_dispatch:
+  push:
+    paths: ["verify/**", ".github/workflows/verify.yml"]
+env:
+  SHRINCS_BIP_REPO: https://github.com/SHRINCS/shrincs-bip
+  SHRINCS_BIP_COMMIT: aba7b302fbd97059a52f06c3feb2acde9d3f56e0
+  LIBSHRINCS_REPO: https://github.com/SHRINCS/libshrincs
+  LIBSHRINCS_COMMIT: e33b4a62a686330f68b043e1c75ff70deeb8db71
+  SECP_REPO: https://github.com/bitcoin-core/secp256k1
+  SECP_TAG: v0.8.0
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: machine
+        run: |
+          mkdir -p out
+          { date -u; uname -a; lscpu; nproc; free -h; gcc --version | head -1; openssl version; python3 --version;
+            echo "sha_ni flag: $(grep -m1 -o -w sha_ni /proc/cpuinfo || echo absent)"; } | tee out/machine.txt
+      - name: fetch pinned sources
+        run: |
+          git clone -q "$SHRINCS_BIP_REPO" shrincs-bip && git -C shrincs-bip checkout -q "$SHRINCS_BIP_COMMIT"
+          git clone -q "$LIBSHRINCS_REPO" libshrincs && git -C libshrincs checkout -q "$LIBSHRINCS_COMMIT"
+          git clone -q --depth 1 --branch "$SECP_TAG" "$SECP_REPO" secp256k1
+          { echo "shrincs-bip $(git -C shrincs-bip rev-parse HEAD)"; echo "libshrincs $(git -C libshrincs rev-parse HEAD)";
+            echo "secp256k1 $SECP_TAG $(git -C secp256k1 rev-parse HEAD)"; } | tee out/versions.txt
+      - name: build libsecp256k1
+        run: |
+          cmake -S secp256k1 -B secp256k1/build -DCMAKE_BUILD_TYPE=Release -DSECP256K1_BUILD_BENCHMARK=ON \
+            -DSECP256K1_ENABLE_MODULE_SCHNORRSIG=ON -DSECP256K1_ENABLE_MODULE_EXTRAKEYS=ON -DBUILD_SHARED_LIBS=OFF \
+            -DSECP256K1_BUILD_TESTS=OFF -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF > /dev/null
+          cmake --build secp256k1/build -j"$(nproc)" > /dev/null
+          ls secp256k1/build/bin secp256k1/build/lib || true
+      - name: libsecp256k1 bench_schnorrsig (upstream benchmark)
+        run: |
+          SECP256K1_BENCH_ITERS=40000 ./secp256k1/build/bin/bench_schnorrsig | tee out/bench_schnorrsig.txt
+      - name: libsecp256k1 own harness (median of 11)
+        run: |
+          gcc -O2 -std=gnu11 verify/bench_secp.c -Isecp256k1/include secp256k1/build/lib/libsecp256k1.a -o bench_secp
+          ./bench_secp 0.3 11 | tee out/bench_secp.jsonl
+      - name: SHRINCS reference - generate signatures, count compressions, time python verifier
+        env:
+          PYTHONHASHSEED: "0"
+        run: |
+          python3 verify/gen_and_count.py "$PWD/shrincs-bip" out 6 | tee out/gen_and_count.log
+      - name: SHRINCS native C verifier (OpenSSL SHA-256, SHA-NI if present)
+        run: |
+          gcc -O3 -march=native -std=gnu11 verify/shrincs_verify.c -lcrypto -o shrincs_verify
+          ./shrincs_verify out/sigs.txt 0.2 11 | tee out/shrincs_verify_shani.jsonl
+      - name: SHRINCS native C verifier, SHA-NI disabled (OPENSSL_ia32cap)
+        run: |
+          OPENSSL_ia32cap=":~0x20000000" ./shrincs_verify out/sigs.txt 0.2 11 | tee out/shrincs_verify_noshani.jsonl
+      - name: libshrincs WOTS+C verify (formally verified portable C)
+        run: |
+          mkdir -p ls_obj
+          (cd ls_obj && gcc -std=c99 -O2 -I../libshrincs/src -I../libshrincs/include -c ../libshrincs/src/*.c)
+          gcc -O2 -std=gnu11 -Ilibshrincs/include verify/bench_wotsc.c ls_obj/*.o -o bench_wotsc
+          ./bench_wotsc 0.3 11 | tee out/bench_wotsc.jsonl
+      - name: summary
+        run: |
+          python3 verify/summarize.py out | tee out/summary.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verify-out
+          path: out/
